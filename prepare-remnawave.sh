@@ -131,27 +131,42 @@ fi
 
 success "Обнаружена ${PRETTY_NAME}"
 
+
 # ---------- FIREWALL QUESTION ----------
 
-step "НАСТРОЙКА FIREWALL"
+CURRENT_STEP="Выбор настройки Firewall"
 
 echo ""
-info "Настройка Firewall является необязательной."
-info "Если включить UFW, будут разрешены порты 22/tcp и 443/tcp."
+step "НАСТРОЙКА FIREWALL (UFW)"
+
+echo ""
+info "Firewall защищает сервер от нежелательных входящих соединений."
+echo ""
+info "При включении будут разрешены следующие порты:"
+echo ""
+printf "${GREEN}  22/tcp  - SSH${RESET}\n"
+printf "${GREEN}  443/tcp - HTTPS${RESET}\n"
+echo ""
+info "Дополнительные порты можно будет указать отдельно."
+echo ""
+info "Если Firewall не нужен, нажмите Enter."
 echo ""
 
-ask "Включить и настроить Firewall (UFW)? [y/N]: "
+ask "Включить Firewall? [y/N]: "
 
 case "$REPLY" in
     y|Y|yes|YES|д|Д|да|ДА)
         FIREWALL_ENABLED="YES"
-        success "Firewall будет настроен."
+        success "Firewall выбран для установки и настройки."
         ;;
     *)
         FIREWALL_ENABLED="NO"
         info "Настройка Firewall пропущена."
         ;;
 esac
+
+echo ""
+success "Проверка системы завершена."
 
 # ---------- NONINTERACTIVE ----------
 
