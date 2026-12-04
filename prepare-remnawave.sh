@@ -21,32 +21,42 @@ RESET='\033[0m'
 LOG="/var/log/remnawave-prepare.log"
 CONFIG="/etc/sysctl.d/99-remnawave.conf"
 
+CURRENT_STEP="Инициализация"
+DEFAULT_IFACE=""
+
 # ---------- OUTPUT ----------
 
 success() {
-    echo -e "${GREEN}[  OK  ]${RESET} $1"
+    printf "${GREEN}[  OK  ]${RESET} %s\n" "$1"
 }
 
 error() {
-    echo -e "${RED}[ ERROR ]${RESET} $1"
+    printf "${RED}[ ERROR ]${RESET} %s\n" "$1"
 }
 
 info() {
-    echo -e "${BLUE}[ INFO ]${RESET} $1"
+    printf "${BLUE}[ INFO ]${RESET} %s\n" "$1"
 }
 
 step() {
     echo ""
-    echo -e "${MAGENTA}==========================================${RESET}"
-    echo -e "${WHITE} $1${RESET}"
-    echo -e "${MAGENTA}==========================================${RESET}"
+    printf "${MAGENTA}==========================================${RESET}\n"
+    printf "${WHITE} %s${RESET}\n" "$1"
+    printf "${MAGENTA}==========================================${RESET}\n"
 }
 
 # ---------- ERROR HANDLER ----------
 
-CURRENT_STEP="Инициализация"
+handle_error() {
+    local rc=$?
+    error "Этап: ${CURRENT_STEP}"
+    error "Код ошибки: ${rc}"
+    error "Строка скрипта: ${BASH_LINENO[0]:-неизвестна}"
+    error "Подробности: ${LOG}"
+    exit "$rc"
+}
 
-trap 'rc=$?; error "Этап: ${CURRENT_STEP}. Команда завершилась с ошибкой (код ${rc}). Строка: ${LINENO}. Подробности: ${LOG}"; exit "$rc"' ERR
+trap handle_error ERR
 
 # ---------- ROOT CHECK ----------
 
@@ -63,9 +73,12 @@ exec > >(tee -a "$LOG") 2>&1
 
 # ---------- HEADER ----------
 
-clear
+if [[ -t 1 && -n "${TERM:-}" ]]; then
+    clear 2>/dev/null || true
+fi
 
-echo -e "${MAGENTA}"
+echo ""
+printf "${MAGENTA}"
 echo "=============================================="
 echo "                                              "
 echo "       REMNAWAVE NODE PREPARATION             "
@@ -73,7 +86,7 @@ echo "                                              "
 echo "              UBUNTU 24.04                    "
 echo "                                              "
 echo "=============================================="
-echo -e "${RESET}"
+printf "${RESET}"
 
 # ---------- OS CHECK ----------
 
@@ -95,8 +108,6 @@ fi
 
 success "Обнаружена ${PRETTY_NAME}"
 
-# ---------- NONINTERACTIVE ----------
-
 export DEBIAN_FRONTEND=noninteractive
 
 # ---------- STEP 1 ----------
@@ -111,7 +122,7 @@ apt-get update
 
 success "Список пакетов обновлён."
 
-info "Установка обновлений..."
+info "Установка системных обновлений..."
 
 apt-get \
     -o Dpkg::Options::="--force-confdef" \
@@ -145,7 +156,7 @@ success "ЭТАП 1 ЗАВЕРШЁН."
 
 # ---------- STEP 2 ----------
 
-CURRENT_STEP="Включение TCP BBR"
+CURRENT_STEP="Включение TCP BBR и FQ"
 
 step "[ 2/4 ] ВКЛЮЧЕНИЕ TCP BBR"
 
@@ -156,7 +167,7 @@ if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
     exit 1
 fi
 
-info "Настройка алгоритма FQ и BBR..."
+info "Создание конфигурации sysctl..."
 
 cat > "$CONFIG" <<'EOF'
 # Remnawave server configuration
@@ -164,7 +175,17 @@ cat > "$CONFIG" <<'EOF'
 # TCP BBR
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+
+# Disable ICMP Echo Requests
+net.ipv4.icmp_echo_ignore_all = 1
+
+# Disable IPv6
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
 EOF
+
+info "Применение настроек..."
 
 sysctl --system
 
@@ -173,13 +194,36 @@ if [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" != "bbr" ]]; then
     exit 1
 fi
 
+success "TCP BBR успешно включён."
+
 if [[ "$(sysctl -n net.core.default_qdisc)" != "fq" ]]; then
-    error "Не удалось активировать FQ."
+    error "Не удалось установить FQ по умолчанию."
     exit 1
 fi
 
-success "TCP BBR успешно включён."
-success "Алгоритм очередей FQ успешно включён."
+success "FQ установлен как алгоритм очередей по умолчанию."
+
+# Проверка фактического сетевого интерфейса
+
+DEFAULT_IFACE=$(ip -4 route show default | awk 'NR==1 {print $5}')
+
+if [[ -z "$DEFAULT_IFACE" ]]; then
+    error "Не найден интерфейс с маршрутом IPv4 по умолчанию."
+    exit 1
+fi
+
+info "Основной сетевой интерфейс: $DEFAULT_IFACE"
+
+info "Применение FQ непосредственно к интерфейсу..."
+
+tc qdisc replace dev "$DEFAULT_IFACE" root fq
+
+if ! tc qdisc show dev "$DEFAULT_IFACE" | grep -qE '^qdisc fq '; then
+    error "FQ не применился к интерфейсу $DEFAULT_IFACE."
+    exit 1
+fi
+
+success "FQ фактически активирован на $DEFAULT_IFACE."
 success "ЭТАП 2 ЗАВЕРШЁН."
 
 # ---------- STEP 3 ----------
@@ -188,21 +232,14 @@ CURRENT_STEP="Отключение ICMP Ping"
 
 step "[ 3/4 ] ОТКЛЮЧЕНИЕ ICMP PING"
 
-info "Добавление параметра ICMP..."
-
-cat >> "$CONFIG" <<'EOF'
-
-# Disable ICMP Echo Requests
-net.ipv4.icmp_echo_ignore_all = 1
-EOF
-
-sysctl --system
+info "Проверка параметра ICMP..."
 
 if [[ "$(sysctl -n net.ipv4.icmp_echo_ignore_all)" != "1" ]]; then
-    error "Не удалось отключить ICMP Echo Requests."
+    error "ICMP Echo Requests не отключены."
     exit 1
 fi
 
+success "net.ipv4.icmp_echo_ignore_all = 1"
 success "Ответы на входящие ICMP Ping отключены."
 success "ЭТАП 3 ЗАВЕРШЁН."
 
@@ -211,18 +248,6 @@ success "ЭТАП 3 ЗАВЕРШЁН."
 CURRENT_STEP="Отключение IPv6"
 
 step "[ 4/4 ] ОТКЛЮЧЕНИЕ IPv6"
-
-info "Добавление параметров отключения IPv6..."
-
-cat >> "$CONFIG" <<'EOF'
-
-# Disable IPv6
-net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1
-EOF
-
-sysctl --system
 
 for parameter in \
     net.ipv6.conf.all.disable_ipv6 \
@@ -249,15 +274,16 @@ CURRENT_STEP="Итоговая проверка"
 step "ИТОГОВЫЙ ОТЧЁТ"
 
 echo ""
-echo -e "${GREEN}[  OK  ]${RESET} Обновление системы"
-echo -e "${GREEN}[  OK  ]${RESET} Установка необходимых пакетов"
-echo -e "${GREEN}[  OK  ]${RESET} TCP BBR"
-echo -e "${GREEN}[  OK  ]${RESET} FQ"
-echo -e "${GREEN}[  OK  ]${RESET} Отключение ICMP Ping"
-echo -e "${GREEN}[  OK  ]${RESET} Отключение IPv6"
+success "Обновление системы"
+success "Установка необходимых пакетов"
+success "TCP BBR"
+success "FQ по умолчанию"
+success "FQ на интерфейсе $DEFAULT_IFACE"
+success "Отключение ICMP Ping"
+success "Отключение IPv6"
 
 echo ""
-echo -e "${GREEN}"
+printf "${GREEN}"
 echo "=============================================="
 echo "                                              "
 echo "          SERVER PREPARATION DONE            "
@@ -265,15 +291,15 @@ echo "                                              "
 echo "       ВСЕ ЭТАПЫ УСПЕШНО ЗАВЕРШЕНЫ!           "
 echo "                                              "
 echo "=============================================="
-echo -e "${RESET}"
+printf "${RESET}"
 
 echo ""
 info "Лог выполнения: $LOG"
 info "Конфигурация: $CONFIG"
 
 echo ""
-echo -e "${YELLOW}ВНИМАНИЕ: рекомендуется перезагрузить сервер.${RESET}"
+printf "${YELLOW}ВНИМАНИЕ: рекомендуется перезагрузить сервер.${RESET}\n"
 echo ""
-echo -e "${WHITE}Для перезагрузки выполните:${RESET}"
-echo -e "${GREEN}reboot${RESET}"
+printf "${WHITE}Для перезагрузки выполните:${RESET}\n"
+printf "${GREEN}reboot${RESET}\n"
 echo ""
