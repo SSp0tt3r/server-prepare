@@ -646,32 +646,36 @@ run_tls_scanner() {
 
     done
 
-    # ---------- CHECK GO VERSION ----------
+# ---------- CHECK GO VERSION ----------
 
-    GO_VERSION=$(go version | awk '{print $3}' | sed 's/^go//')
+info "Проверка версии Go..."
 
-    if ! python3 - "$GO_VERSION" <<'PY'
+GO_VERSION=$(go version | awk '{print $3}' | sed 's/^go//')
+
+if ! python3 - "$GO_VERSION" <<'PY'
 import sys
 
 parts = sys.argv[1].split(".")
 major = int(parts[0])
 minor = int(parts[1])
 
-if (major, minor) < (1, 21):
+if (major, minor) < (1, 26):
     sys.exit(1)
 PY
-    then
+then
+    info "Обнаружена старая версия Go: $GO_VERSION"
+    info "Установка актуального Go Toolchain..."
 
-        error "Требуется Go версии 1.21 или новее."
-        error "Установленная версия: $GO_VERSION"
+    export GOTOOLCHAIN=auto
 
+    if ! go version; then
+        error "Не удалось установить актуальный Go Toolchain."
         SCANNER_STATUS="FAILED"
-
         return 0
-
     fi
+fi
 
-    success "Go версии $GO_VERSION подходит."
+success "Go Toolchain готов."
 
     # ---------- DETECT SERVER IPv4 ----------
 
@@ -755,36 +759,26 @@ PY
 
     success "Исходники успешно получены."
 
-    # ---------- BUILD ----------
+  # ---------- BUILD ----------
 
-    info "Компиляция TLSRealityScanner..."
+info "Компиляция TLSRealityScanner..."
 
-    if ! (
-        cd "$SCANNER_DIR/source"
-        go build -o "$SCANNER_BINARY" .
-    ); then
+if ! (
+    cd "$SCANNER_DIR/source"
+    export GOTOOLCHAIN=auto
+    go build -o "$SCANNER_BINARY" .
+); then
 
-        error "Не удалось собрать TLSRealityScanner."
+    error "Не удалось собрать TLSRealityScanner."
 
-        SCANNER_STATUS="FAILED"
+    SCANNER_STATUS="FAILED"
 
-        return 0
+    return 0
+fi
 
-    fi
+chmod 755 "$SCANNER_BINARY"
 
-    chmod 755 "$SCANNER_BINARY"
-
-    if [[ ! -x "$SCANNER_BINARY" ]]; then
-
-        error "Исполняемый файл не найден."
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    success "TLSRealityScanner установлен."
+success "TLSRealityScanner успешно собран."
 
     # ---------- PREPARE SCAN ----------
 
