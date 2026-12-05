@@ -1,3 +1,4 @@
+
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
@@ -6,11 +7,19 @@ set -Eeuo pipefail
 # Remnawave Node Preparation Script
 # Ubuntu 24.04 LTS
 #
-# Опционально:
-#   - UFW Firewall
-#   - RealiTLScanner v0.2.1 (Infinity mode, 180 seconds)
+# Возможности:
+#   - Обновление системы
+#   - Настройка UFW Firewall (опционально)
+#   - Настройка TCP BBR / FQ
+#   - Отключение ICMP echo
+#   - Отключение IPv6
+#   - RealiTLScanner v0.2.1 (опционально)
+#   - Infinity mode с ограничением 180 секунд
+#   - Обработка CERT_DOMAIN из CSV
 #
-# RealiTLScanner не требует установки Go.
+# Запуск с GitHub:
+# curl -fsSL "RAW_GITHUB_URL" -o /tmp/remnawave-prepare.sh &&
+# sudo bash /tmp/remnawave-prepare.sh
 # ============================================================
 
 # -------------------- НАСТРОЙКИ --------------------
@@ -20,6 +29,7 @@ SYSCTL_FILE="/etc/sysctl.d/99-remnawave.conf"
 
 SCANNER_DIR="/opt/realitlscanner"
 SCANNER_BINARY="/usr/local/bin/RealiTLScanner"
+
 SCANNER_URL="https://github.com/XTLS/RealiTLScanner/releases/download/v0.2.1/RealiTLScanner-linux-64"
 
 SCANNER_CSV="$SCANNER_DIR/results.csv"
@@ -90,6 +100,14 @@ if [[ "$EUID" -ne 0 ]]; then
     exit 1
 fi
 
+# -------------------- ПРОВЕРКА ТЕРМИНАЛА --------------------
+
+if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
+    echo "Ошибка: скрипт требует интерактивный терминал."
+    echo "Запусти его из SSH-сессии или локальной консоли."
+    exit 1
+fi
+
 # -------------------- ПРОВЕРКА ОС --------------------
 
 log "Проверка операционной системы..."
@@ -108,14 +126,21 @@ fi
 
 success "Обнаружена Ubuntu 24.04 LTS"
 
-# -------------------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ --------------------
+# ============================================================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ============================================================
 
 ask_yes_no() {
     local prompt="$1"
     local answer
 
     while true; do
-        read -r -p "$prompt [y/n]: " answer
+        printf "%s [y/n]: " "$prompt" > /dev/tty
+
+        if ! IFS= read -r answer < /dev/tty; then
+            error "Не удалось прочитать ответ из терминала."
+            return 2
+        fi
 
         case "${answer,,}" in
             y|yes|д|да)
@@ -125,7 +150,7 @@ ask_yes_no() {
                 return 1
                 ;;
             *)
-                echo "Введите y или n."
+                printf "Введите y или n.\n" > /dev/tty
                 ;;
         esac
     done
@@ -146,15 +171,19 @@ echo
 if ask_yes_no "Включить и настроить UFW Firewall?"; then
     FIREWALL_ENABLED="YES"
 else
+    result=$?
+    [[ "$result" -eq 1 ]] || exit "$result"
     FIREWALL_ENABLED="NO"
 fi
 
 # Вопрос №2: Scanner
-# Не зависит от ответа на вопрос про Firewall.
+# Не зависит от ответа про Firewall.
 
 if ask_yes_no "Запустить RealiTLScanner в Infinity mode на 180 секунд?"; then
     SCANNER_ENABLED="YES"
 else
+    result=$?
+    [[ "$result" -eq 1 ]] || exit "$result"
     SCANNER_ENABLED="NO"
 fi
 
@@ -205,11 +234,10 @@ configure_firewall() {
     local ssh_port="22"
     local additional_ports
     local port
+    local detected_port
 
-    # Пытаемся определить SSH-порт из конфигурации sshd.
+    # Определение SSH-порта.
     if command -v sshd >/dev/null 2>&1; then
-        local detected_port
-
         detected_port=$(sshd -T 2>/dev/null |
             awk '$1 == "port" {print $2; exit}' || true)
 
@@ -220,7 +248,6 @@ configure_firewall() {
 
     log "SSH-порт: $ssh_port"
 
-    # Политики UFW.
     ufw default deny incoming
     ufw default allow outgoing
 
@@ -233,7 +260,12 @@ configure_firewall() {
 
     # Дополнительные порты.
     echo
-    read -r -p "Дополнительные TCP-порты через запятую (Enter — пропустить): " additional_ports
+    printf "Дополнительные TCP-порты через запятую (Enter — пропустить): " > /dev/tty
+
+    if ! IFS= read -r additional_ports < /dev/tty; then
+        error "Не удалось прочитать дополнительные порты."
+        return 1
+    fi
 
     if [[ -n "$additional_ports" ]]; then
         IFS=',' read -ra PORT_ARRAY <<< "$additional_ports"
@@ -276,13 +308,10 @@ fi
 configure_sysctl() {
     log "Настройка сетевых параметров ядра..."
 
-    # Загружаем модуль BBR, если он доступен.
     modprobe tcp_bbr 2>/dev/null || true
 
     cat > "$SYSCTL_FILE" <<'EOF'
-# ============================================================
 # Remnawave Node network optimizations
-# ============================================================
 
 # TCP congestion control
 net.core.default_qdisc = fq
@@ -311,8 +340,18 @@ configure_sysctl
 detect_server_ipv4() {
     log "Определение основного сетевого интерфейса..."
 
-    DEFAULT_IFACE=$(ip -4 route show default |
-        awk 'NR == 1 {print $5}')
+    local default_route
+
+    default_route=$(ip -4 route show default | awk 'NR == 1 {print $0}')
+
+    DEFAULT_IFACE=$(awk '{
+        for (i = 1; i <= NF; i++) {
+            if ($i == "dev") {
+                print $(i + 1)
+                exit
+            }
+        }
+    }' <<< "$default_route")
 
     if [[ -z "$DEFAULT_IFACE" ]]; then
         error "Не удалось определить основной сетевой интерфейс."
@@ -346,20 +385,19 @@ install_scanner() {
 
     mkdir -p "$SCANNER_DIR"
 
-    # Удаляем предыдущий бинарник и результаты,
-    # чтобы не использовать старые данные.
     rm -f "$SCANNER_BINARY"
     rm -f "$SCANNER_CSV"
 
     log "Загрузка готового Linux-бинарника..."
 
-    if ! wget -O "$SCANNER_BINARY" "$SCANNER_URL"; then
+    if ! wget -q --show-progress -O "$SCANNER_BINARY" "$SCANNER_URL"; then
         error "Не удалось скачать RealiTLScanner."
+        rm -f "$SCANNER_BINARY"
         SCANNER_STATUS="FAILED"
         return 1
     fi
 
-    # Проверяем ELF-заголовок скачанного файла.
+    # Проверка ELF-заголовка.
     local elf_header
 
     elf_header=$(od -An -tx1 -N4 "$SCANNER_BINARY" | tr -d ' \n')
@@ -398,7 +436,7 @@ process_scanner_results() {
 
     local summary_file="$SCANNER_DIR/summary.txt"
 
-    python3 - "$SCANNER_CSV" "$SCANNER_REPORT" "$summary_file" <<'PYTHON'
+    if python3 - "$SCANNER_CSV" "$SCANNER_REPORT" "$summary_file" <<'PYTHON'
 import csv
 import sys
 from collections import Counter
@@ -410,7 +448,6 @@ summary_path = sys.argv[3]
 
 domains = Counter()
 total_rows = 0
-errors = []
 
 try:
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as file:
@@ -419,7 +456,6 @@ try:
         if not reader.fieldnames:
             raise ValueError("CSV не содержит заголовков")
 
-        # Ищем CERT_DOMAIN без учёта регистра.
         cert_column = None
 
         for field in reader.fieldnames:
@@ -432,23 +468,19 @@ try:
 
         for row in reader:
             total_rows += 1
-
             domain = (row.get(cert_column) or "").strip().lower()
 
             if domain:
                 domains[domain] += 1
 
 except Exception as exc:
-    errors.append(str(exc))
-
-if errors:
     with open(summary_path, "w", encoding="utf-8") as file:
         file.write("0\n0\nERROR\n")
 
     with open(report_path, "w", encoding="utf-8") as file:
-        file.write("Ошибка обработки CSV: " + "; ".join(errors) + "\n")
+        file.write("Ошибка обработки CSV: " + str(exc) + "\n")
 
-    print("Ошибка обработки CSV:", "; ".join(errors))
+    print("Ошибка обработки CSV:", exc)
     sys.exit(1)
 
 unique_count = len(domains)
@@ -471,9 +503,7 @@ if domains:
         55
     )
 
-    lines.append(
-        f"{'CERT_DOMAIN':<{name_width}}  {'COUNT':>8}"
-    )
+    lines.append(f"{'CERT_DOMAIN':<{name_width}}  {'COUNT':>8}")
     lines.append("-" * 72)
 
     for domain, count in sorted(
@@ -507,10 +537,9 @@ print(report)
 print()
 print("Отчёт сохранён:", report_path)
 PYTHON
-
-    local python_exit=$?
-
-    if [[ "$python_exit" -ne 0 ]]; then
+    then
+        :
+    else
         warning "Не удалось полностью обработать CSV."
         SCANNER_STATUS="PARTIAL"
         return 0
@@ -554,24 +583,18 @@ run_tls_scanner() {
     log "Начальный IPv4: $SCANNER_IPV4"
     log "Порт: $SCANNER_PORT"
     log "Потоки: $SCANNER_THREADS"
-    log "Таймаут одного подключения: ${SCANNER_TIMEOUT}s"
+    log "Таймаут подключения: ${SCANNER_TIMEOUT}s"
     log "Общее время сканирования: ${SCANNER_DURATION}s"
 
-    warning "Сканирование выполняется с IP этого VPS. Учитывай правила провайдера и допустимую нагрузку на сеть."
+    warning "Сканирование может создавать заметную сетевую нагрузку. Используй его только в рамках разрешённого доступа."
 
     rm -f "$SCANNER_CSV"
     touch "$SCANNER_LOG"
 
     log "Запуск сканера..."
 
-    # Важно:
-    # Передаём только IPv4 без CIDR.
-    # Это включает Infinity mode.
-    #
-    # timeout ограничивает всю работу 180 секундами.
-    # Если процесс не завершится сам, отправляется TERM,
-    # затем через 5 секунд — KILL.
-
+    # Только IPv4 без CIDR — Infinity mode.
+    # Максимальное время работы — 180 секунд.
     timeout \
         --signal=TERM \
         --kill-after=5s \
@@ -584,10 +607,9 @@ run_tls_scanner() {
         -out "$SCANNER_CSV" \
         > >(tee -a "$SCANNER_LOG") 2>&1 &
 
-    local scanner_pid=$!
+    local scanner_pid=$?
 
-    log "RealiTLScanner запущен. PID: $scanner_pid"
-    log "Ожидание завершения (максимум ${SCANNER_DURATION} секунд)..."
+    log "Ожидание завершения сканирования (максимум 180 секунд)..."
 
     if wait "$scanner_pid"; then
         SCANNER_EXIT_CODE=0
@@ -598,7 +620,7 @@ run_tls_scanner() {
 
         if [[ "$SCANNER_EXIT_CODE" -eq 124 ]]; then
             SCANNER_STATUS="PARTIAL"
-            warning "Достигнут лимит ${SCANNER_DURATION} секунд. Сканирование остановлено."
+            warning "Достигнут лимит 180 секунд. Сканирование остановлено."
         elif [[ "$SCANNER_EXIT_CODE" -eq 137 || "$SCANNER_EXIT_CODE" -eq 143 ]]; then
             SCANNER_STATUS="PARTIAL"
             warning "Процесс сканера был остановлен."
@@ -608,9 +630,6 @@ run_tls_scanner() {
         fi
     fi
 
-    log "Код завершения: $SCANNER_EXIT_CODE"
-
-    # Дадим системе завершить запись CSV.
     sleep 1
 
     process_scanner_results
@@ -675,6 +694,7 @@ echo "RealiTLScanner:"
 echo "  Статус: $SCANNER_STATUS"
 
 if [[ "$SCANNER_ENABLED" == "YES" ]]; then
+    echo "  Версия: v0.2.1"
     echo "  Режим: Infinity mode"
     echo "  Начальный IPv4: ${SCANNER_IPV4:-не определён}"
     echo "  Лимит времени: ${SCANNER_DURATION} секунд"
