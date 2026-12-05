@@ -1,339 +1,294 @@
-
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -Eeuo pipefail
 
-# ==================================================
-# REMNAWAVE NODE PREPARATION
+# ============================================================
+# Remnawave Node Preparation Script
 # Ubuntu 24.04 LTS
-# ==================================================
+#
+# Опционально:
+#   - UFW Firewall
+#   - RealiTLScanner v0.2.1 (Infinity mode, 180 seconds)
+#
+# RealiTLScanner не требует установки Go.
+# ============================================================
 
-# ---------- COLORS ----------
+# -------------------- НАСТРОЙКИ --------------------
 
-RED='\033[1;31m'
-GREEN='\033[1;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[1;36m'
-MAGENTA='\033[1;35m'
-WHITE='\033[1;37m'
-RESET='\033[0m'
+LOG_FILE="/var/log/remnawave-prepare.log"
+SYSCTL_FILE="/etc/sysctl.d/99-remnawave.conf"
 
-LOG="/var/log/remnawave-prepare.log"
-CONFIG="/etc/sysctl.d/99-remnawave.conf"
-
-CURRENT_STEP="Инициализация"
-DEFAULT_IFACE=""
-FIREWALL_ENABLED="NO"
-FIREWALL_STATUS="DISABLED"
-
-SCANNER_ENABLED="NO"
-SCANNER_STATUS="SKIPPED"
-SCANNER_CIDR=""
-SCANNER_IPV4=""
 SCANNER_DIR="/opt/realitlscanner"
 SCANNER_BINARY="/usr/local/bin/RealiTLScanner"
-SCANNER_CSV="/opt/realitlscanner/results.csv"
+SCANNER_URL="https://github.com/XTLS/RealiTLScanner/releases/download/v0.2.1/RealiTLScanner-linux-64"
+
+SCANNER_CSV="$SCANNER_DIR/results.csv"
 SCANNER_LOG="/var/log/realitlscanner.log"
 SCANNER_REPORT="/var/log/realitlscanner-report.txt"
 
-# ---------- OUTPUT ----------
+SCANNER_DURATION=180
+SCANNER_THREADS=20
+SCANNER_TIMEOUT=3
+SCANNER_PORT=443
+
+FIREWALL_ENABLED="NO"
+SCANNER_ENABLED="NO"
+
+FIREWALL_STATUS="SKIPPED"
+SCANNER_STATUS="SKIPPED"
+
+SCANNER_IPV4=""
+SCANNER_EXIT_CODE="N/A"
+SCANNER_DOMAINS_COUNT=0
+SCANNER_UNIQUE_COUNT=0
+
+# -------------------- ЦВЕТА --------------------
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# -------------------- ЛОГИРОВАНИЕ --------------------
+
+mkdir -p "$(dirname "$LOG_FILE")"
+touch "$LOG_FILE"
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+log() {
+    echo -e "${BLUE}[$(date '+%Y-%m-%d %H:%M:%S')]${NC} $*"
+}
 
 success() {
-    printf "${GREEN}[  OK  ]${RESET} %s\n" "$1"
+    echo -e "${GREEN}[ OK ]${NC} $*"
+}
+
+warning() {
+    echo -e "${YELLOW}[WARN]${NC} $*"
 }
 
 error() {
-    printf "${RED}[ ERROR ]${RESET} %s\n" "$1"
+    echo -e "${RED}[FAIL]${NC} $*"
 }
 
-info() {
-    printf "${BLUE}[ INFO ]${RESET} %s\n" "$1"
+on_error() {
+    local exit_code=$?
+    error "Ошибка выполнения. Код: $exit_code. Строка: ${BASH_LINENO[0]:-unknown}"
+    error "Подробности находятся в $LOG_FILE"
+    exit "$exit_code"
 }
 
-step() {
-    echo ""
-    printf "${MAGENTA}==========================================${RESET}\n"
-    printf "${WHITE} %s${RESET}\n" "$1"
-    printf "${MAGENTA}==========================================${RESET}\n"
-}
+trap on_error ERR
 
-# ---------- ERROR HANDLER ----------
+# -------------------- ПРОВЕРКА ROOT --------------------
 
-handle_error() {
-    local rc=$?
-
-    error "Этап: ${CURRENT_STEP}"
-    error "Код ошибки: ${rc}"
-    error "Строка скрипта: ${BASH_LINENO[0]:-неизвестна}"
-    error "Подробности: ${LOG}"
-
-    exit "$rc"
-}
-
-trap handle_error ERR
-
-# ---------- INTERACTIVE INPUT ----------
-
-ask() {
-    local prompt="$1"
-    local answer
-
-    if [[ ! -r /dev/tty ]]; then
-        error "Не найден терминал для ввода ответов."
-        error "Запустите скрипт из интерактивного SSH-терминала."
-        exit 1
-    fi
-
-    printf "${YELLOW}%s${RESET}" "$prompt" > /dev/tty
-
-    IFS= read -r answer < /dev/tty || {
-        error "Не удалось получить ответ."
-        exit 1
-    }
-
-    REPLY="$answer"
-}
-
-# ---------- ROOT CHECK ----------
-
-if [[ $EUID -ne 0 ]]; then
-    error "Запустите скрипт от root."
-    echo "Используйте: curl ... | sudo bash"
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Запусти скрипт от root:"
+    echo "sudo bash $0"
     exit 1
 fi
 
-# ---------- LOGGING ----------
+# -------------------- ПРОВЕРКА ОС --------------------
 
-touch "$LOG"
-exec > >(tee -a "$LOG") 2>&1
-
-# ---------- HEADER ----------
-
-if [[ -t 1 && -n "${TERM:-}" ]]; then
-    clear 2>/dev/null || true
-fi
-
-echo ""
-printf "${MAGENTA}"
-echo "=============================================="
-echo "                                              "
-echo "       REMNAWAVE NODE PREPARATION             "
-echo "                                              "
-echo "              UBUNTU 24.04                    "
-echo "                                              "
-echo "=============================================="
-printf "${RESET}"
-
-# ---------- OS CHECK ----------
-
-CURRENT_STEP="Проверка операционной системы"
-
-step "[ 0/5 ] ПРОВЕРКА СИСТЕМЫ"
+log "Проверка операционной системы..."
 
 if [[ ! -f /etc/os-release ]]; then
-    error "Не найден файл /etc/os-release."
+    error "Не найден /etc/os-release"
     exit 1
 fi
 
 source /etc/os-release
 
-if [[ "$ID" != "ubuntu" || "$VERSION_ID" != "24.04" ]]; then
-    error "Требуется Ubuntu 24.04. Обнаружено: ${PRETTY_NAME}"
+if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "24.04" ]]; then
+    error "Скрипт предназначен для Ubuntu 24.04 LTS."
     exit 1
 fi
 
-success "Обнаружена ${PRETTY_NAME}"
+success "Обнаружена Ubuntu 24.04 LTS"
 
-# ---------- FIREWALL QUESTION ----------
+# -------------------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ --------------------
 
-CURRENT_STEP="Выбор настройки Firewall"
+ask_yes_no() {
+    local prompt="$1"
+    local answer
 
-echo ""
-step "НАСТРОЙКА FIREWALL (UFW)"
+    while true; do
+        read -r -p "$prompt [y/n]: " answer
 
-echo ""
-info "Firewall защищает сервер от нежелательных входящих соединений."
-echo ""
-info "При включении будут разрешены следующие порты:"
-echo ""
+        case "${answer,,}" in
+            y|yes|д|да)
+                return 0
+                ;;
+            n|no|н|нет)
+                return 1
+                ;;
+            *)
+                echo "Введите y или n."
+                ;;
+        esac
+    done
+}
 
-printf "${GREEN}  22/tcp  - SSH${RESET}\n"
-printf "${GREEN}  443/tcp - HTTPS${RESET}\n"
+# ============================================================
+# ВОПРОСЫ ПОЛЬЗОВАТЕЛЮ
+# ============================================================
 
-echo ""
-info "Дополнительные порты можно будет указать отдельно."
-echo ""
-info "Если Firewall не нужен, нажмите Enter."
-echo ""
+echo
+echo "============================================================"
+echo "             НАСТРОЙКА REMNAWAVE NODE"
+echo "============================================================"
+echo
 
-ask "Включить Firewall? [y/N]: "
+# Вопрос №1: Firewall
 
-case "$REPLY" in
-    y|Y|yes|YES|д|Д|да|ДА)
-        FIREWALL_ENABLED="YES"
-        success "Firewall выбран для установки и настройки."
-        ;;
-    *)
-        FIREWALL_ENABLED="NO"
-        info "Настройка Firewall пропущена."
-        ;;
-esac
+if ask_yes_no "Включить и настроить UFW Firewall?"; then
+    FIREWALL_ENABLED="YES"
+else
+    FIREWALL_ENABLED="NO"
+fi
 
-# ---------- TLSREALITYSCANNER QUESTION ----------
+# Вопрос №2: Scanner
+# Не зависит от ответа на вопрос про Firewall.
 
-CURRENT_STEP="Выбор TLSRealityScanner"
+if ask_yes_no "Запустить RealiTLScanner в Infinity mode на 180 секунд?"; then
+    SCANNER_ENABLED="YES"
+else
+    SCANNER_ENABLED="NO"
+fi
 
-echo ""
-step "ДОПОЛНИТЕЛЬНОЕ СКАНИРОВАНИЕ TLSREALITYSCANNER"
+echo
+log "Настройки пользователя:"
+log "UFW Firewall: $FIREWALL_ENABLED"
+log "RealiTLScanner: $SCANNER_ENABLED"
+echo
 
-echo ""
-info "Доступна дополнительная проверка TLSRealityScanner."
-info "Программа обнаруживает TLS-серверы и извлекает"
-info "домены из их сертификатов."
-echo ""
+# ============================================================
+# ОБНОВЛЕНИЕ СИСТЕМЫ
+# ============================================================
 
-info "Сканирование будет проводиться по полному CIDR"
-info "основного IPv4-интерфейса сервера."
-echo ""
-
-info "Продолжительность сканирования: 180 секунд."
-info "Программа будет работать в фоновом режиме."
-echo ""
-
-info "Официальный репозиторий:"
-info "https://github.com/XTLS/RealiTLScanner"
-echo ""
-
-ask "Запустить TLSRealityScanner? [y/N]: "
-
-case "$REPLY" in
-    y|Y|yes|YES|д|Д|да|ДА)
-        SCANNER_ENABLED="YES"
-        success "TLSRealityScanner выбран."
-        ;;
-    *)
-        SCANNER_ENABLED="NO"
-        SCANNER_STATUS="SKIPPED"
-        info "Сканирование пропущено."
-        ;;
-esac
-
-echo ""
-success "Проверка системы завершена."
-
-# ---------- NONINTERACTIVE ----------
-
-export DEBIAN_FRONTEND=noninteractive
-
-# ---------- STEP 1 ----------
-
-CURRENT_STEP="Обновление системы"
-
-step "[ 1/5 ] ОБНОВЛЕНИЕ СИСТЕМЫ"
-
-info "Обновление списка пакетов..."
+log "Обновление списка пакетов..."
 
 apt-get update
 
-success "Список пакетов обновлён."
+log "Установка обновлений..."
 
-info "Установка системных обновлений..."
+DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 
-apt-get \
-    -o Dpkg::Options::="--force-confdef" \
-    -o Dpkg::Options::="--force-confold" \
-    upgrade -y
-
-success "Системные пакеты обновлены."
-
-info "Установка необходимых утилит..."
+log "Установка необходимых утилит..."
 
 PACKAGES=(
+    ca-certificates
     curl
     wget
-    nano
-    sudo
-    ca-certificates
-    gnupg
-    lsb-release
     iproute2
-    net-tools
+    python3
+    sudo
 )
 
 if [[ "$FIREWALL_ENABLED" == "YES" ]]; then
     PACKAGES+=(ufw)
 fi
 
-if [[ "$SCANNER_ENABLED" == "YES" ]]; then
-    PACKAGES+=(
-        git
-        golang-go
-        python3
-    )
-fi
+DEBIAN_FRONTEND=noninteractive apt-get install -y "${PACKAGES[@]}"
 
-apt-get install -y "${PACKAGES[@]}"
+success "Системные пакеты установлены"
 
-for package in curl wget nano sudo iproute2; do
-    if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null |
-        grep -q "install ok installed"; then
+# ============================================================
+# НАСТРОЙКА UFW FIREWALL
+# ============================================================
 
-        error "Пакет $package не установлен."
-        exit 1
+configure_firewall() {
+    log "Начало настройки UFW Firewall..."
+
+    local ssh_port="22"
+    local additional_ports
+    local port
+
+    # Пытаемся определить SSH-порт из конфигурации sshd.
+    if command -v sshd >/dev/null 2>&1; then
+        local detected_port
+
+        detected_port=$(sshd -T 2>/dev/null |
+            awk '$1 == "port" {print $2; exit}' || true)
+
+        if [[ "$detected_port" =~ ^[0-9]+$ ]]; then
+            ssh_port="$detected_port"
+        fi
     fi
-done
+
+    log "SSH-порт: $ssh_port"
+
+    # Политики UFW.
+    ufw default deny incoming
+    ufw default allow outgoing
+
+    # Стандартные порты.
+    ufw allow 22/tcp
+    ufw allow 443/tcp
+
+    # Текущий SSH-порт.
+    ufw allow "$ssh_port/tcp"
+
+    # Дополнительные порты.
+    echo
+    read -r -p "Дополнительные TCP-порты через запятую (Enter — пропустить): " additional_ports
+
+    if [[ -n "$additional_ports" ]]; then
+        IFS=',' read -ra PORT_ARRAY <<< "$additional_ports"
+
+        for port in "${PORT_ARRAY[@]}"; do
+            port="$(echo "$port" | xargs)"
+
+            if [[ "$port" =~ ^[0-9]+$ ]] &&
+               (( port >= 1 && port <= 65535 )); then
+
+                ufw allow "$port/tcp"
+                log "Разрешён TCP-порт $port"
+            else
+                warning "Некорректный порт пропущен: $port"
+            fi
+        done
+    fi
+
+    # Включение Firewall.
+    ufw --force enable
+
+    success "UFW Firewall настроен и включён."
+
+    ufw status verbose
+
+    FIREWALL_STATUS="ENABLED"
+}
 
 if [[ "$FIREWALL_ENABLED" == "YES" ]]; then
-    if ! dpkg-query -W -f='${Status}' ufw 2>/dev/null |
-        grep -q "install ok installed"; then
-
-        error "Не удалось установить UFW."
-        exit 1
-    fi
-
-    success "UFW установлен."
+    configure_firewall
+else
+    log "Настройка Firewall пропущена."
+    FIREWALL_STATUS="SKIPPED"
 fi
 
-if [[ "$SCANNER_ENABLED" == "YES" ]]; then
+# ============================================================
+# СИСТЕМНЫЕ СЕТЕВЫЕ НАСТРОЙКИ
+# ============================================================
 
-    for package in git golang-go python3; do
-        if ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null |
-            grep -q "install ok installed"; then
+configure_sysctl() {
+    log "Настройка сетевых параметров ядра..."
 
-            error "Не удалось установить $package."
-            exit 1
-        fi
-    done
+    # Загружаем модуль BBR, если он доступен.
+    modprobe tcp_bbr 2>/dev/null || true
 
-    success "Git, Go и Python установлены."
-fi
+    cat > "$SYSCTL_FILE" <<'EOF'
+# ============================================================
+# Remnawave Node network optimizations
+# ============================================================
 
-success "Необходимые пакеты установлены."
-success "ЭТАП 1 ЗАВЕРШЁН."
-
-# ---------- STEP 2 ----------
-
-CURRENT_STEP="Включение TCP BBR и FQ"
-
-step "[ 2/5 ] ВКЛЮЧЕНИЕ TCP BBR"
-
-info "Проверка поддержки BBR ядром..."
-
-if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
-    error "Текущее ядро не поддерживает BBR."
-    exit 1
-fi
-
-info "Создание конфигурации sysctl..."
-
-cat > "$CONFIG" <<'EOF'
-# Remnawave server configuration
-
-# TCP BBR
+# TCP congestion control
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 
-# Disable ICMP Echo Requests
+# Disable ICMP echo replies
 net.ipv4.icmp_echo_ignore_all = 1
 
 # Disable IPv6
@@ -342,809 +297,402 @@ net.ipv6.conf.default.disable_ipv6 = 1
 net.ipv6.conf.lo.disable_ipv6 = 1
 EOF
 
-info "Применение настроек..."
+    sysctl --system
 
-sysctl --system
+    success "Сетевые параметры применены."
+}
 
-if [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" != "bbr" ]]; then
-    error "Не удалось активировать BBR."
-    exit 1
-fi
+configure_sysctl
 
-success "TCP BBR успешно включён."
+# ============================================================
+# ОПРЕДЕЛЕНИЕ ОСНОВНОГО ИНТЕРФЕЙСА И IPv4
+# ============================================================
 
-if [[ "$(sysctl -n net.core.default_qdisc)" != "fq" ]]; then
-    error "Не удалось установить FQ по умолчанию."
-    exit 1
-fi
+detect_server_ipv4() {
+    log "Определение основного сетевого интерфейса..."
 
-success "FQ установлен по умолчанию."
+    DEFAULT_IFACE=$(ip -4 route show default |
+        awk 'NR == 1 {print $5}')
 
-DEFAULT_IFACE=$(ip -4 route show default | awk 'NR==1 {print $5}')
-
-if [[ -z "$DEFAULT_IFACE" ]]; then
-    error "Не найден интерфейс с маршрутом IPv4 по умолчанию."
-    exit 1
-fi
-
-info "Основной интерфейс: $DEFAULT_IFACE"
-
-tc qdisc replace dev "$DEFAULT_IFACE" root fq
-
-if ! tc qdisc show dev "$DEFAULT_IFACE" | grep -qE '^qdisc fq '; then
-    error "FQ не применился к интерфейсу $DEFAULT_IFACE."
-    exit 1
-fi
-
-success "FQ активирован на интерфейсе $DEFAULT_IFACE."
-success "ЭТАП 2 ЗАВЕРШЁН."
-
-# ---------- STEP 3 ----------
-
-CURRENT_STEP="Отключение ICMP Ping"
-
-step "[ 3/5 ] ОТКЛЮЧЕНИЕ ICMP PING"
-
-if [[ "$(sysctl -n net.ipv4.icmp_echo_ignore_all)" != "1" ]]; then
-    error "Не удалось отключить ICMP Echo Requests."
-    exit 1
-fi
-
-success "ICMP Echo Requests отключены."
-success "ЭТАП 3 ЗАВЕРШЁН."
-
-# ---------- STEP 4 ----------
-
-CURRENT_STEP="Отключение IPv6"
-
-step "[ 4/5 ] ОТКЛЮЧЕНИЕ IPv6"
-
-for parameter in \
-    net.ipv6.conf.all.disable_ipv6 \
-    net.ipv6.conf.default.disable_ipv6 \
-    net.ipv6.conf.lo.disable_ipv6
-do
-    value=$(sysctl -n "$parameter")
-
-    if [[ "$value" != "1" ]]; then
-        error "Не удалось отключить IPv6: $parameter (значение: $value)."
-        exit 1
+    if [[ -z "$DEFAULT_IFACE" ]]; then
+        error "Не удалось определить основной сетевой интерфейс."
+        return 1
     fi
 
-    success "$parameter = $value"
-done
+    log "Основной интерфейс: $DEFAULT_IFACE"
 
-success "IPv6 успешно отключён."
-success "ЭТАП 4 ЗАВЕРШЁН."
+    SCANNER_IPV4=$(ip -o -4 addr show dev "$DEFAULT_IFACE" scope global |
+        awk 'NR == 1 {
+            split($4, address, "/");
+            print address[1]
+        }')
 
-# ---------- STEP 5: FIREWALL ----------
-
-CURRENT_STEP="Настройка Firewall"
-
-step "[ 5/5 ] НАСТРОЙКА FIREWALL"
-
-if [[ "$FIREWALL_ENABLED" == "YES" ]]; then
-
-    info "Настройка правил UFW..."
-
-    # Сохранение SSH-порта, если он известен из SSH-сессии
-
-    SSH_PORT=""
-
-    if [[ -n "${SSH_CONNECTION:-}" ]]; then
-        SSH_PORT="${SSH_CONNECTION##* }"
+    if [[ -z "$SCANNER_IPV4" ]]; then
+        error "Не удалось определить IPv4 основного интерфейса."
+        return 1
     fi
 
-    # Если SSH_CONNECTION недоступна,
-    # определяем порты, на которых слушает sshd.
-
-    if [[ -z "$SSH_PORT" ]]; then
-
-        while read -r state recv send local_addr peer process; do
-
-            if [[ "${process:-}" == *sshd* ]]; then
-
-                candidate="${local_addr##*:}"
-
-                if [[ "$candidate" =~ ^[0-9]+$ ]]; then
-                    SSH_PORT="$candidate"
-                    break
-                fi
-
-            fi
-
-        done < <(ss -lntpH 2>/dev/null || true)
-
-    fi
-
-    ufw default deny incoming
-    ufw default allow outgoing
-
-    info "Открытие стандартных портов..."
-
-    ufw allow 22/tcp comment 'SSH'
-    ufw allow 443/tcp comment 'HTTPS'
-
-    if [[ -n "$SSH_PORT" && "$SSH_PORT" != "22" ]]; then
-
-        if [[ "$SSH_PORT" =~ ^[0-9]+$ ]] &&
-            (( SSH_PORT >= 1 && SSH_PORT <= 65535 )); then
-
-            ufw allow "${SSH_PORT}/tcp" comment 'Current SSH port'
-
-            success "Дополнительно разрешён текущий SSH-порт: $SSH_PORT/tcp"
-
-        fi
-
-    fi
-
-    success "Разрешены 22/tcp и 443/tcp."
-
-    # ---------- EXTRA PORTS INPUT ----------
-
-    echo ""
-
-    info "Теперь можно добавить собственные порты."
-
-    echo ""
-    printf "${WHITE}Формат ввода (через запятую):${RESET}\n"
-    echo ""
-
-    echo "  80"
-    echo "  8080/tcp"
-    echo "  8443/tcp"
-    echo "  10000:10100/udp"
-
-    echo ""
-    echo "Пример:"
-    echo "  80, 8080/tcp, 8443/tcp, 10000:10100/udp"
-    echo ""
-
-    info "Если дополнительные порты не нужны, просто нажмите Enter."
-
-    echo ""
-
-    while true; do
-
-        ask "Дополнительные порты: "
-
-        PORT_INPUT="$REPLY"
-
-        if [[ -z "$PORT_INPUT" ]]; then
-            success "Дополнительные порты не добавлены."
-            break
-        fi
-
-        IFS=',' read -r -a PORT_ITEMS <<< "$PORT_INPUT"
-
-        VALIDATION_ERROR=""
-
-        for item in "${PORT_ITEMS[@]}"; do
-
-            item="${item//[[:space:]]/}"
-
-            if [[ ! "$item" =~ ^([0-9]{1,5})(:([0-9]{1,5}))?(/(tcp|udp))?$ ]]; then
-                VALIDATION_ERROR="Неверный формат: $item"
-                break
-            fi
-
-            START_PORT="${BASH_REMATCH[1]}"
-            END_PORT="${BASH_REMATCH[3]:-}"
-            PROTOCOL="${BASH_REMATCH[5]:-tcp}"
-
-            if (( START_PORT < 1 || START_PORT > 65535 )); then
-                VALIDATION_ERROR="Недопустимый порт: $START_PORT"
-                break
-            fi
-
-            if [[ -n "$END_PORT" ]]; then
-
-                if (( END_PORT < 1 || END_PORT > 65535 || END_PORT < START_PORT )); then
-                    VALIDATION_ERROR="Неверный диапазон: $START_PORT:$END_PORT"
-                    break
-                fi
-
-                if [[ "$item" != */tcp && "$item" != */udp ]]; then
-                    VALIDATION_ERROR="Для диапазона обязательно укажите /tcp или /udp: $item"
-                    break
-                fi
-
-            fi
-
-        done
-
-        if [[ -n "$VALIDATION_ERROR" ]]; then
-
-            error "$VALIDATION_ERROR"
-
-            info "Попробуйте ещё раз. Пример: 80, 8080/tcp, 10000:10100/udp"
-
-            continue
-
-        fi
-
-        for item in "${PORT_ITEMS[@]}"; do
-
-            item="${item//[[:space:]]/}"
-
-            if [[ "$item" == */* ]]; then
-                ufw allow "$item"
-            else
-                ufw allow "${item}/tcp"
-            fi
-
-            success "Добавлено правило: $item"
-
-        done
-
-        break
-
-    done
-
-    # ---------- ENABLE FIREWALL ----------
-
-    info "Включение UFW..."
-
-    ufw --force enable
-
-    if ! ufw status | grep -q "Status: active"; then
-        error "UFW не удалось активировать."
-        exit 1
-    fi
-
-    FIREWALL_STATUS="ACTIVE"
-
-    success "Firewall успешно активирован."
-
-else
-
-    FIREWALL_STATUS="DISABLED"
-
-    info "Firewall пропущен по выбору пользователя."
-
-fi
-
-success "ЭТАП 5 ЗАВЕРШЁН."
-
-# ==================================================
-# OPTIONAL STEP 6: TLSREALITYSCANNER
-# ==================================================
-
-run_tls_scanner() {
-
-    CURRENT_STEP="TLSRealityScanner"
-
-    step "[ EXTRA ] TLSREALITYSCANNER"
-
-    if [[ "$SCANNER_ENABLED" != "YES" ]]; then
-
-        SCANNER_STATUS="SKIPPED"
-
-        info "TLSRealityScanner пропущен."
-
-        return 0
-
-    fi
-
-    REPO_URL="https://github.com/XTLS/RealiTLScanner.git"
-
-    # ---------- CHECK DEPENDENCIES ----------
-
-    info "Проверка необходимых инструментов..."
-
-    for cmd in git go python3 timeout; do
-
-        if ! command -v "$cmd" >/dev/null 2>&1; then
-
-            error "Не найдена команда: $cmd"
-
-            SCANNER_STATUS="FAILED"
-
-            return 0
-
-        fi
-
-    done
-
-# ---------- CHECK GO VERSION ----------
-
-info "Проверка версии Go..."
-
-GO_VERSION=$(go version | awk '{print $3}' | sed 's/^go//')
-
-if ! python3 - "$GO_VERSION" <<'PY'
-import sys
-
-parts = sys.argv[1].split(".")
-major = int(parts[0])
-minor = int(parts[1])
-
-if (major, minor) < (1, 26):
-    sys.exit(1)
-PY
-then
-    info "Обнаружена старая версия Go: $GO_VERSION"
-    info "Установка актуального Go Toolchain..."
-
-    export GOTOOLCHAIN=auto
-
-    if ! go version; then
-        error "Не удалось установить актуальный Go Toolchain."
-        SCANNER_STATUS="FAILED"
-        return 0
-    fi
-fi
-
-success "Go Toolchain готов."
-
-    # ---------- DETECT SERVER IPv4 ----------
-
-    info "Определение IPv4 и сетевого интерфейса..."
-
-    SERVER_CIDR=$(ip -o -4 addr show dev "$DEFAULT_IFACE" scope global |
-        awk 'NR==1 {print $4}')
-
-    if [[ -z "$SERVER_CIDR" ]]; then
-
-        error "Не удалось определить IPv4/CIDR сервера."
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    SCANNER_IPV4="${SERVER_CIDR%/*}"
-
-    # Preserve the full interface CIDR without /24 truncation.
-
-    SCANNER_CIDR="$SERVER_CIDR"
-
-    info "Основной интерфейс: $DEFAULT_IFACE"
-    info "IPv4 сервера: $SCANNER_IPV4"
-    info "Полный CIDR сканирования: $SCANNER_CIDR"
-
-    # ---------- CHECK GITHUB REPOSITORY ----------
-
-    info "Проверка официального репозитория GitHub..."
-
-    if ! git ls-remote --exit-code "$REPO_URL" HEAD >/dev/null 2>&1; then
-
-        error "Репозиторий недоступен: $REPO_URL"
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    success "Официальный репозиторий доступен."
-
-    # ---------- CLONE SOURCE ----------
-
-    info "Получение актуальных исходников..."
-
-    mkdir -p "$SCANNER_DIR"
-
-    SOURCE_TEMP="$SCANNER_DIR/source.tmp"
-
-    rm -rf "$SOURCE_TEMP"
-
-    if ! git clone --depth 1 "$REPO_URL" "$SOURCE_TEMP"; then
-
-        error "Не удалось получить исходники."
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    if [[ ! -f "$SOURCE_TEMP/go.mod" ||
-          ! -f "$SOURCE_TEMP/main.go" ]]; then
-
-        error "Структура репозитория не соответствует ожидаемой."
-
-        rm -rf "$SOURCE_TEMP"
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    rm -rf "$SCANNER_DIR/source"
-
-    mv "$SOURCE_TEMP" "$SCANNER_DIR/source"
-
-    success "Исходники успешно получены."
-
-  # ---------- BUILD ----------
-
-info "Компиляция TLSRealityScanner..."
-
-if ! (
-    cd "$SCANNER_DIR/source"
-    export GOTOOLCHAIN=auto
-    go build -o "$SCANNER_BINARY" .
-); then
-
-    error "Не удалось собрать TLSRealityScanner."
-
-    SCANNER_STATUS="FAILED"
-
-    return 0
-fi
-
-chmod 755 "$SCANNER_BINARY"
-
-success "TLSRealityScanner успешно собран."
-
-    # ---------- PREPARE SCAN ----------
-
-    rm -f "$SCANNER_CSV"
-
-    touch "$SCANNER_LOG"
-
-    info "Подготовка сканирования..."
-
-    echo ""
-
-    info "Цель: $SCANNER_CIDR"
-    info "Порт: 443/tcp"
-    info "Количество потоков: 20"
-    info "Timeout одного соединения: 3 секунды"
-    info "Общее время сканирования: 180 секунд"
-
-    echo ""
-
-    # ---------- BACKGROUND SCAN ----------
-
-    info "Запуск сканирования в фоновом режиме..."
-
-    timeout \
-        --signal=TERM \
-        --kill-after=5s \
-        180s \
-        "$SCANNER_BINARY" \
-        -addr "$SCANNER_CIDR" \
-        -port 443 \
-        -thread 20 \
-        -timeout 3 \
-        -out "$SCANNER_CSV" \
-        > "$SCANNER_LOG" 2>&1 &
-
-    SCANNER_PID=$!
-
-    success "Сканер запущен. PID: $SCANNER_PID"
-
-    info "Ожидание завершения сканирования..."
-
-    set +e
-
-    wait "$SCANNER_PID"
-
-    SCAN_EXIT_CODE=$?
-
-    set -e
-
-    # ---------- SCAN STATUS ----------
-
-    case "$SCAN_EXIT_CODE" in
-
-        0)
-            success "Сканирование завершено раньше лимита."
-            ;;
-
-        124|137)
-            success "Достигнут лимит времени сканирования: 180 секунд."
-            ;;
-
-        *)
-            error "Сканер завершился с кодом $SCAN_EXIT_CODE."
-            info "Подробности: $SCANNER_LOG"
-            ;;
-
-    esac
-
-    # ---------- CHECK RESULTS ----------
-
-    info "Проверка полученных результатов..."
-
-    if [[ ! -s "$SCANNER_CSV" ]]; then
-
-        if [[ "$SCAN_EXIT_CODE" -eq 0 ||
-              "$SCAN_EXIT_CODE" -eq 124 ||
-              "$SCAN_EXIT_CODE" -eq 137 ]]; then
-
-            SCANNER_STATUS="NO_RESULTS"
-
-            printf "Результаты сканирования отсутствуют.\n" \
-                > "$SCANNER_REPORT"
-
-            info "TLS-серверы с подходящими результатами не обнаружены."
-
-        else
-
-            SCANNER_STATUS="FAILED"
-
-            printf "Сканирование завершилось с ошибкой.\n" \
-                > "$SCANNER_REPORT"
-
-            info "CSV с результатами не создан."
-
-        fi
-
-        return 0
-
-    fi
-
-    # ---------- PROCESS CSV ----------
-
-    info "Обработка CSV и подсчёт частотности доменов..."
-
-    if ! python3 - "$SCANNER_CSV" "$SCANNER_REPORT" "$SCANNER_CIDR" <<'PY'
-import csv
-import sys
-from collections import Counter
-
-source = sys.argv[1]
-report = sys.argv[2]
-network = sys.argv[3]
-
-domains = Counter()
-
-with open(source, newline="", encoding="utf-8-sig") as file:
-
-    reader = csv.DictReader(file)
-
-    if not reader.fieldnames or "CERT_DOMAIN" not in reader.fieldnames:
-        raise SystemExit("В CSV отсутствует колонка CERT_DOMAIN")
-
-    for row in reader:
-
-        domain = (row.get("CERT_DOMAIN") or "").strip().lower()
-
-        if domain:
-            domains[domain] += 1
-
-with open(report, "w", encoding="utf-8") as file:
-
-    file.write("\n")
-    file.write("=" * 76 + "\n")
-    file.write("          TLSREALITYSCANNER — РЕЗУЛЬТАТЫ СКАНИРОВАНИЯ\n")
-    file.write("=" * 76 + "\n\n")
-
-    file.write(f"Подсеть: {network}\n")
-    file.write("Порт: 443/tcp\n")
-    file.write("Лимит времени: 180 секунд\n\n")
-
-    if not domains:
-
-        file.write("Домены в сертификатах не обнаружены.\n")
-
-    else:
-
-        domain_width = max(
-            len("Домены (cert-domain)"),
-            max(len(domain) for domain in domains)
-        )
-
-        count_width = len("Счётчик частотности")
-
-        separator = "-" * (domain_width + count_width + 4)
-
-        file.write(
-            f"{'Домены (cert-domain)':<{domain_width}}"
-            f"    "
-            f"{'Счётчик частотности':>{count_width}}\n"
-        )
-
-        file.write(separator + "\n")
-
-        for domain, count in sorted(
-            domains.items(),
-            key=lambda item: (-item[1], item[0])
-        ):
-
-            file.write(
-                f"{domain:<{domain_width}}"
-                f"    "
-                f"{count:>{count_width}}\n"
-            )
-
-        file.write(separator + "\n")
-
-        file.write(
-            f"Уникальных доменов: {len(domains)}\n"
-        )
-
-        file.write(
-            f"Всего обнаружений: {sum(domains.values())}\n"
-        )
-
-PY
-    then
-
-        error "Не удалось обработать CSV."
-
-        SCANNER_STATUS="FAILED"
-
-        return 0
-
-    fi
-
-    # ---------- FINAL SCAN STATUS ----------
-
-    if [[ "$SCAN_EXIT_CODE" -eq 0 ||
-          "$SCAN_EXIT_CODE" -eq 124 ||
-          "$SCAN_EXIT_CODE" -eq 137 ]]; then
-
-        SCANNER_STATUS="COMPLETED"
-
-    else
-
-        SCANNER_STATUS="PARTIAL"
-
-    fi
-
-    success "Результаты успешно обработаны."
-
-    info "CSV: $SCANNER_CSV"
-    info "Отчёт: $SCANNER_REPORT"
-    info "Лог: $SCANNER_LOG"
+    log "IPv4 сервера: $SCANNER_IPV4"
 
     return 0
 }
 
-# ---------- RUN OPTIONAL SCANNER ----------
+# ============================================================
+# УСТАНОВКА REALITLSCANNER
+# ============================================================
 
-run_tls_scanner
+install_scanner() {
+    log "Установка RealiTLScanner v0.2.1..."
 
-# ==================================================
-# FINAL REPORT
-# ==================================================
+    mkdir -p "$SCANNER_DIR"
 
-CURRENT_STEP="Итоговая проверка"
+    # Удаляем предыдущий бинарник и результаты,
+    # чтобы не использовать старые данные.
+    rm -f "$SCANNER_BINARY"
+    rm -f "$SCANNER_CSV"
 
-step "ИТОГОВЫЙ ОТЧЁТ"
+    log "Загрузка готового Linux-бинарника..."
 
-echo ""
+    if ! wget -O "$SCANNER_BINARY" "$SCANNER_URL"; then
+        error "Не удалось скачать RealiTLScanner."
+        SCANNER_STATUS="FAILED"
+        return 1
+    fi
 
-success "Обновление системы"
-success "Установка необходимых пакетов"
-success "TCP BBR"
-success "FQ по умолчанию"
-success "FQ на интерфейсе $DEFAULT_IFACE"
-success "Отключение ICMP Ping"
-success "Отключение IPv6"
+    # Проверяем ELF-заголовок скачанного файла.
+    local elf_header
 
-echo ""
+    elf_header=$(od -An -tx1 -N4 "$SCANNER_BINARY" | tr -d ' \n')
 
-if [[ "$FIREWALL_STATUS" == "ACTIVE" ]]; then
+    if [[ "$elf_header" != "7f454c46" ]]; then
+        error "Скачанный файл не является Linux ELF-бинарником."
+        rm -f "$SCANNER_BINARY"
+        SCANNER_STATUS="FAILED"
+        return 1
+    fi
 
-    success "UFW: АКТИВЕН"
+    chmod +x "$SCANNER_BINARY"
 
-    echo ""
+    if [[ ! -x "$SCANNER_BINARY" ]]; then
+        error "Не удалось сделать RealiTLScanner исполняемым."
+        SCANNER_STATUS="FAILED"
+        return 1
+    fi
 
-    printf "${WHITE}РАЗРЕШЁННЫЕ ПРАВИЛА FIREWALL:${RESET}\n"
+    success "RealiTLScanner v0.2.1 установлен."
+    return 0
+}
 
-    echo ""
+# ============================================================
+# ОБРАБОТКА CSV
+# ============================================================
 
-    ufw status numbered
+process_scanner_results() {
+    log "Обработка результатов RealiTLScanner..."
 
-    echo ""
+    if [[ ! -s "$SCANNER_CSV" ]]; then
+        warning "CSV-файл отсутствует или пуст."
+        SCANNER_STATUS="NO_RESULTS"
+        return 0
+    fi
 
-    info "Политика входящих соединений: deny"
-    info "Политика исходящих соединений: allow"
+    local summary_file="$SCANNER_DIR/summary.txt"
 
-else
+    python3 - "$SCANNER_CSV" "$SCANNER_REPORT" "$summary_file" <<'PYTHON'
+import csv
+import sys
+from collections import Counter
+from datetime import datetime
 
-    printf "${YELLOW}[ SKIP ]${RESET} Firewall не включался.\n"
+csv_path = sys.argv[1]
+report_path = sys.argv[2]
+summary_path = sys.argv[3]
 
-fi
+domains = Counter()
+total_rows = 0
+errors = []
 
-# ---------- TLSREALITYSCANNER FINAL REPORT ----------
+try:
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
 
-echo ""
+        if not reader.fieldnames:
+            raise ValueError("CSV не содержит заголовков")
 
-step "РЕЗУЛЬТАТЫ TLSREALITYSCANNER"
+        # Ищем CERT_DOMAIN без учёта регистра.
+        cert_column = None
 
-case "$SCANNER_STATUS" in
+        for field in reader.fieldnames:
+            if field and field.strip().upper() == "CERT_DOMAIN":
+                cert_column = field
+                break
 
-    COMPLETED)
+        if cert_column is None:
+            raise ValueError("В CSV отсутствует колонка CERT_DOMAIN")
 
-        success "Сканирование завершено."
+        for row in reader:
+            total_rows += 1
 
-        echo ""
+            domain = (row.get(cert_column) or "").strip().lower()
 
-        cat "$SCANNER_REPORT"
+            if domain:
+                domains[domain] += 1
 
-        ;;
+except Exception as exc:
+    errors.append(str(exc))
 
-    PARTIAL)
+if errors:
+    with open(summary_path, "w", encoding="utf-8") as file:
+        file.write("0\n0\nERROR\n")
 
-        error "Сканирование завершилось с ошибкой."
+    with open(report_path, "w", encoding="utf-8") as file:
+        file.write("Ошибка обработки CSV: " + "; ".join(errors) + "\n")
 
-        echo ""
+    print("Ошибка обработки CSV:", "; ".join(errors))
+    sys.exit(1)
 
-        if [[ -f "$SCANNER_REPORT" ]]; then
-            cat "$SCANNER_REPORT"
+unique_count = len(domains)
+
+lines = []
+lines.append("=" * 72)
+lines.append("             REALITLSCANNER — ОТЧЁТ")
+lines.append("=" * 72)
+lines.append("Время формирования: " + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+lines.append("")
+lines.append(f"Всего обработано строк CSV: {total_rows}")
+lines.append(f"Уникальных CERT_DOMAIN: {unique_count}")
+lines.append("")
+lines.append("ЧАСТОТА CERT_DOMAIN")
+lines.append("-" * 72)
+
+if domains:
+    name_width = min(
+        max(max(len(name) for name in domains), len("CERT_DOMAIN")),
+        55
+    )
+
+    lines.append(
+        f"{'CERT_DOMAIN':<{name_width}}  {'COUNT':>8}"
+    )
+    lines.append("-" * 72)
+
+    for domain, count in sorted(
+        domains.items(),
+        key=lambda item: (-item[1], item[0])
+    ):
+        display_name = domain
+
+        if len(display_name) > name_width:
+            display_name = display_name[:name_width - 3] + "..."
+
+        lines.append(f"{display_name:<{name_width}}  {count:>8}")
+else:
+    lines.append("Домены CERT_DOMAIN не обнаружены.")
+
+lines.append("")
+lines.append("=" * 72)
+
+report = "\n".join(lines)
+
+with open(report_path, "w", encoding="utf-8") as file:
+    file.write(report + "\n")
+
+with open(summary_path, "w", encoding="utf-8") as file:
+    file.write(f"{total_rows}\n")
+    file.write(f"{unique_count}\n")
+    file.write("OK\n")
+
+print()
+print(report)
+print()
+print("Отчёт сохранён:", report_path)
+PYTHON
+
+    local python_exit=$?
+
+    if [[ "$python_exit" -ne 0 ]]; then
+        warning "Не удалось полностью обработать CSV."
+        SCANNER_STATUS="PARTIAL"
+        return 0
+    fi
+
+    if [[ -f "$summary_file" ]]; then
+        SCANNER_DOMAINS_COUNT=$(sed -n '1p' "$summary_file")
+        SCANNER_UNIQUE_COUNT=$(sed -n '2p' "$summary_file")
+    fi
+
+    if (( SCANNER_UNIQUE_COUNT > 0 )); then
+        success "Найдено уникальных доменов: $SCANNER_UNIQUE_COUNT"
+    else
+        warning "В результатах нет CERT_DOMAIN."
+    fi
+
+    return 0
+}
+
+# ============================================================
+# ЗАПУСК REALITLSCANNER
+# ============================================================
+
+run_tls_scanner() {
+    echo
+    log "============================================================"
+    log "             REALITLSCANNER — INFINITY MODE"
+    log "============================================================"
+
+    if ! detect_server_ipv4; then
+        SCANNER_STATUS="FAILED"
+        return 0
+    fi
+
+    if ! install_scanner; then
+        warning "Установка сканера не выполнена."
+        return 0
+    fi
+
+    log "Режим: Infinity mode"
+    log "Начальный IPv4: $SCANNER_IPV4"
+    log "Порт: $SCANNER_PORT"
+    log "Потоки: $SCANNER_THREADS"
+    log "Таймаут одного подключения: ${SCANNER_TIMEOUT}s"
+    log "Общее время сканирования: ${SCANNER_DURATION}s"
+
+    warning "Сканирование выполняется с IP этого VPS. Учитывай правила провайдера и допустимую нагрузку на сеть."
+
+    rm -f "$SCANNER_CSV"
+    touch "$SCANNER_LOG"
+
+    log "Запуск сканера..."
+
+    # Важно:
+    # Передаём только IPv4 без CIDR.
+    # Это включает Infinity mode.
+    #
+    # timeout ограничивает всю работу 180 секундами.
+    # Если процесс не завершится сам, отправляется TERM,
+    # затем через 5 секунд — KILL.
+
+    timeout \
+        --signal=TERM \
+        --kill-after=5s \
+        "${SCANNER_DURATION}s" \
+        "$SCANNER_BINARY" \
+        -addr "$SCANNER_IPV4" \
+        -port "$SCANNER_PORT" \
+        -thread "$SCANNER_THREADS" \
+        -timeout "$SCANNER_TIMEOUT" \
+        -out "$SCANNER_CSV" \
+        > >(tee -a "$SCANNER_LOG") 2>&1 &
+
+    local scanner_pid=$!
+
+    log "RealiTLScanner запущен. PID: $scanner_pid"
+    log "Ожидание завершения (максимум ${SCANNER_DURATION} секунд)..."
+
+    if wait "$scanner_pid"; then
+        SCANNER_EXIT_CODE=0
+        SCANNER_STATUS="COMPLETED"
+        success "Сканер завершился самостоятельно."
+    else
+        SCANNER_EXIT_CODE=$?
+
+        if [[ "$SCANNER_EXIT_CODE" -eq 124 ]]; then
+            SCANNER_STATUS="PARTIAL"
+            warning "Достигнут лимит ${SCANNER_DURATION} секунд. Сканирование остановлено."
+        elif [[ "$SCANNER_EXIT_CODE" -eq 137 || "$SCANNER_EXIT_CODE" -eq 143 ]]; then
+            SCANNER_STATUS="PARTIAL"
+            warning "Процесс сканера был остановлен."
+        else
+            SCANNER_STATUS="FAILED"
+            warning "Сканер завершился с кодом $SCANNER_EXIT_CODE."
         fi
+    fi
 
-        ;;
+    log "Код завершения: $SCANNER_EXIT_CODE"
 
-    NO_RESULTS)
+    # Дадим системе завершить запись CSV.
+    sleep 1
 
-        info "Сканирование завершено. Результатов нет."
+    process_scanner_results
 
-        echo ""
+    if [[ "$SCANNER_STATUS" == "COMPLETED" && ! -s "$SCANNER_CSV" ]]; then
+        SCANNER_STATUS="NO_RESULTS"
+    fi
 
-        if [[ -f "$SCANNER_REPORT" ]]; then
-            cat "$SCANNER_REPORT"
-        fi
+    if [[ "$SCANNER_STATUS" == "PARTIAL" && ! -s "$SCANNER_CSV" ]]; then
+        SCANNER_STATUS="NO_RESULTS"
+    fi
 
-        ;;
+    echo
+    log "Сканирование завершено."
+    log "CSV: $SCANNER_CSV"
+    log "Лог: $SCANNER_LOG"
+    log "Отчёт: $SCANNER_REPORT"
+}
 
-    FAILED)
-
-        error "TLSRealityScanner не удалось запустить или обработать результаты."
-
-        info "Основные этапы подготовки сервера выполнены."
-
-        if [[ -f "$SCANNER_LOG" ]]; then
-            info "Лог сканера: $SCANNER_LOG"
-        fi
-
-        ;;
-
-    SKIPPED)
-
-        info "Сканирование пропущено по выбору пользователя."
-
-        ;;
-
-esac
+# ============================================================
+# ОПЦИОНАЛЬНЫЙ ЭТАП СКАНИРОВАНИЯ
+# ============================================================
 
 if [[ "$SCANNER_ENABLED" == "YES" ]]; then
-
-    echo ""
-
-    info "Подсеть сканирования: $SCANNER_CIDR"
-    info "CSV: $SCANNER_CSV"
-    info "Лог: $SCANNER_LOG"
-    info "Отчёт: $SCANNER_REPORT"
-
+    run_tls_scanner
+else
+    log "Этап RealiTLScanner пропущен по выбору пользователя."
+    SCANNER_STATUS="SKIPPED"
 fi
 
-# ---------- FINISH ----------
+# ============================================================
+# ИТОГОВЫЙ ОТЧЁТ
+# ============================================================
 
-echo ""
+echo
+echo "============================================================"
+echo "             REMNAWAVE NODE — ИТОГОВЫЙ ОТЧЁТ"
+echo "============================================================"
 
-printf "${GREEN}"
+echo
+echo "Система:"
+echo "  ОС: Ubuntu 24.04 LTS"
+echo "  Обновление пакетов: выполнено"
 
-echo "=============================================="
-echo "                                              "
-echo "          SERVER PREPARATION DONE             "
-echo "                                              "
-echo "       ВСЕ ЭТАПЫ УСПЕШНО ЗАВЕРШЕНЫ!           "
-echo "                                              "
-echo "=============================================="
+echo
+echo "Firewall:"
+echo "  UFW: $FIREWALL_STATUS"
 
-printf "${RESET}"
+if [[ "$FIREWALL_STATUS" == "ENABLED" ]]; then
+    ufw status
+fi
 
-echo ""
+echo
+echo "Сетевые настройки:"
+echo "  TCP congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+echo "  Default qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
+echo "  ICMP echo ignore: $(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || echo unknown)"
+echo "  IPv6 disabled: $(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo unknown)"
 
-info "Лог выполнения: $LOG"
-info "Конфигурация: $CONFIG"
+echo
+echo "RealiTLScanner:"
+echo "  Статус: $SCANNER_STATUS"
 
-echo ""
+if [[ "$SCANNER_ENABLED" == "YES" ]]; then
+    echo "  Режим: Infinity mode"
+    echo "  Начальный IPv4: ${SCANNER_IPV4:-не определён}"
+    echo "  Лимит времени: ${SCANNER_DURATION} секунд"
+    echo "  Код завершения: $SCANNER_EXIT_CODE"
+    echo "  Всего строк CSV: $SCANNER_DOMAINS_COUNT"
+    echo "  Уникальных CERT_DOMAIN: $SCANNER_UNIQUE_COUNT"
+    echo "  CSV: $SCANNER_CSV"
+    echo "  Лог: $SCANNER_LOG"
+    echo "  Отчёт: $SCANNER_REPORT"
+fi
 
-printf "${YELLOW}ВНИМАНИЕ: рекомендуется перезагрузить сервер.${RESET}\n"
+echo
+echo "Основной лог:"
+echo "  $LOG_FILE"
 
-echo ""
+echo
+echo "============================================================"
+echo "             ПОДГОТОВКА ЗАВЕРШЕНА"
+echo "============================================================"
 
-printf "${WHITE}Для перезагрузки выполните:${RESET}\n"
-printf "${GREEN}reboot${RESET}\n"
-
-echo ""
+success "Скрипт завершил работу."
